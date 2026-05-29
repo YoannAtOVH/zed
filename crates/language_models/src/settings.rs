@@ -109,6 +109,8 @@ impl settings::Settings for AllLanguageModelSettings {
                         OpenAiCompatibleSettings {
                             api_url: value.api_url,
                             available_models: value.available_models,
+                            fetch_models: value.fetch_models,
+                            fetched_model_defaults: value.fetched_model_defaults,
                         },
                     )
                 })

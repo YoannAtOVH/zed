@@ -275,6 +275,27 @@ impl MergeFrom for OpenAiReasoningEffort {
 pub struct OpenAiCompatibleSettingsContent {
     pub api_url: String,
     pub available_models: Vec<OpenAiCompatibleAvailableModel>,
+    /// When true, Zed calls `GET {api_url}/models` once an API key is set and
+    /// exposes every returned model id alongside `available_models`. Settings
+    /// entries with a matching `name` override the fetched defaults.
+    #[serde(default)]
+    pub fetch_models: bool,
+    /// Defaults applied to models discovered via `/v1/models`, since the
+    /// standard OpenAI listing endpoint does not return token limits or
+    /// capabilities.
+    #[serde(default)]
+    pub fetched_model_defaults: OpenAiCompatibleFetchedModelDefaults,
+}
+
+#[with_fallible_options]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct OpenAiCompatibleFetchedModelDefaults {
+    pub max_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub max_completion_tokens: Option<u64>,
+    pub reasoning_effort: Option<OpenAiReasoningEffort>,
+    #[serde(default)]
+    pub capabilities: OpenAiCompatibleModelCapabilities,
 }
 
 #[with_fallible_options]

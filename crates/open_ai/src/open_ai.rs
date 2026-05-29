@@ -781,6 +781,67 @@ pub async fn stream_completion(
     }
 }
 
+/// A raw model entry returned by the OpenAI `/v1/models` listing endpoint.
+///
+/// Only `id` is guaranteed by the OpenAI spec; the remaining fields are
+/// `#[serde(default)]` so we can tolerate the many compatible servers that
+/// either omit them or return them as `null`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ListModelEntry {
+    pub id: String,
+    #[serde(default)]
+    pub owned_by: Option<String>,
+    #[serde(default)]
+    pub created: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListModelsResponse {
+    data: Vec<ListModelEntry>,
+}
+
+/// Fetch the list of models exposed by an OpenAI-compatible server via
+/// `GET {api_url}/models`. The returned entries are the raw model rows; the
+/// caller is responsible for mapping them onto its own `Model` representation.
+pub async fn list_models(
+    client: &dyn HttpClient,
+    api_url: &str,
+    api_key: &str,
+) -> Result<Vec<ListModelEntry>> {
+    let uri = format!("{api_url}/models");
+
+    let request = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .body(AsyncBody::default())
+        .context("failed to build OpenAI models list request")?;
+
+    let mut response = client
+        .send(request)
+        .await
+        .context("failed to send OpenAI models list request")?;
+
+    let mut body = String::new();
+    response
+        .body_mut()
+        .read_to_string(&mut body)
+        .await
+        .context("failed to read OpenAI models list response")?;
+
+    anyhow::ensure!(
+        response.status().is_success(),
+        "failed to list OpenAI-compatible models: {} {}",
+        response.status(),
+        body,
+    );
+
+    let parsed: ListModelsResponse = serde_json::from_str(&body)
+        .context("failed to parse OpenAI-compatible models list response")?;
+    Ok(parsed.data)
+}
+
 #[derive(Copy, Clone, Serialize, Deserialize)]
 pub enum OpenAiEmbeddingModel {
     #[serde(rename = "text-embedding-3-small")]

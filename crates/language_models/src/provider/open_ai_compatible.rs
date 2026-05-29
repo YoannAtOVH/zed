@@ -1,4 +1,5 @@
 use anyhow::Result;
+use collections::BTreeMap;
 use convert_case::{Case, Casing};
 use credentials_provider::CredentialsProvider;
 use futures::{FutureExt, StreamExt, future::BoxFuture};
@@ -26,12 +27,21 @@ use crate::provider::open_ai::{
     OpenAiEventMapper, OpenAiResponseEventMapper, into_open_ai, into_open_ai_response,
 };
 pub use settings::OpenAiCompatibleAvailableModel as AvailableModel;
+pub use settings::OpenAiCompatibleFetchedModelDefaults as FetchedModelDefaults;
 pub use settings::OpenAiCompatibleModelCapabilities as ModelCapabilities;
+
+/// Fallback context window for models discovered via `/v1/models` when neither
+/// the endpoint nor the user's `fetched_model_defaults.max_tokens` supplies a
+/// value. Picked to match the smallest mainstream GPT-class window so models
+/// remain usable even if the upstream silently truncates.
+const DEFAULT_FETCHED_MAX_TOKENS: u64 = 128_000;
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct OpenAiCompatibleSettings {
     pub api_url: String,
     pub available_models: Vec<AvailableModel>,
+    pub fetch_models: bool,
+    pub fetched_model_defaults: FetchedModelDefaults,
 }
 
 pub struct OpenAiCompatibleLanguageModelProvider {
@@ -46,6 +56,9 @@ pub struct State {
     api_key_state: ApiKeyState,
     settings: OpenAiCompatibleSettings,
     credentials_provider: Arc<dyn CredentialsProvider>,
+    http_client: Arc<dyn HttpClient>,
+    fetched_models: Vec<AvailableModel>,
+    fetch_models_task: Option<Task<Result<()>>>,
 }
 
 impl State {
@@ -56,24 +69,93 @@ impl State {
     fn set_api_key(&mut self, api_key: Option<String>, cx: &mut Context<Self>) -> Task<Result<()>> {
         let credentials_provider = self.credentials_provider.clone();
         let api_url = SharedString::new(self.settings.api_url.as_str());
-        self.api_key_state.store(
+        let should_fetch_models = api_key.is_some() && self.settings.fetch_models;
+        let task = self.api_key_state.store(
             api_url,
             api_key,
             |this| &mut this.api_key_state,
             credentials_provider,
             cx,
-        )
+        );
+        self.fetched_models.clear();
+        self.fetch_models_task = None;
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if result.is_ok() && should_fetch_models {
+                this.update(cx, |this, cx| this.restart_fetch_models_task(cx))
+                    .ok();
+            }
+            result
+        })
     }
 
     fn authenticate(&mut self, cx: &mut Context<Self>) -> Task<Result<(), AuthenticateError>> {
         let credentials_provider = self.credentials_provider.clone();
         let api_url = SharedString::new(self.settings.api_url.clone());
-        self.api_key_state.load_if_needed(
+        let task = self.api_key_state.load_if_needed(
             api_url,
             |this| &mut this.api_key_state,
             credentials_provider,
             cx,
-        )
+        );
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if result.is_ok() {
+                this.update(cx, |this, cx| this.restart_fetch_models_task(cx))
+                    .ok();
+            }
+            result
+        })
+    }
+
+    fn fetch_models(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let http_client = self.http_client.clone();
+        let api_url = self.settings.api_url.clone();
+        let defaults = self.settings.fetched_model_defaults.clone();
+        let Some(api_key) = self.api_key_state.key(&api_url) else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot fetch OpenAI-compatible models without an API key"
+            )));
+        };
+
+        cx.spawn(async move |this, cx| {
+            let entries =
+                open_ai::list_models(http_client.as_ref(), &api_url, api_key.as_ref()).await?;
+            let models = entries
+                .into_iter()
+                .map(|entry| entry_to_available_model(entry, &defaults))
+                .collect::<Vec<_>>();
+
+            this.update(cx, |this, cx| {
+                this.fetched_models = models;
+                cx.notify();
+            })
+        })
+    }
+
+    fn restart_fetch_models_task(&mut self, cx: &mut Context<Self>) {
+        if self.is_authenticated() && self.settings.fetch_models {
+            let task = self.fetch_models(cx);
+            self.fetch_models_task.replace(task);
+        } else {
+            self.fetched_models.clear();
+            self.fetch_models_task = None;
+        }
+    }
+}
+
+fn entry_to_available_model(
+    entry: open_ai::ListModelEntry,
+    defaults: &FetchedModelDefaults,
+) -> AvailableModel {
+    AvailableModel {
+        name: entry.id,
+        display_name: None,
+        max_tokens: defaults.max_tokens.unwrap_or(DEFAULT_FETCHED_MAX_TOKENS),
+        max_output_tokens: defaults.max_output_tokens,
+        max_completion_tokens: defaults.max_completion_tokens,
+        reasoning_effort: defaults.reasoning_effort,
+        capabilities: defaults.capabilities.clone(),
     }
 }
 
@@ -97,6 +179,10 @@ impl OpenAiCompatibleLanguageModelProvider {
                     return;
                 };
                 if &this.settings != &settings {
+                    let url_changed = this.settings.api_url != settings.api_url;
+                    let fetch_flag_changed = this.settings.fetch_models != settings.fetch_models;
+                    let defaults_changed =
+                        this.settings.fetched_model_defaults != settings.fetched_model_defaults;
                     let credentials_provider = this.credentials_provider.clone();
                     let api_url = SharedString::new(settings.api_url.as_str());
                     this.api_key_state.handle_url_change(
@@ -106,6 +192,15 @@ impl OpenAiCompatibleLanguageModelProvider {
                         cx,
                     );
                     this.settings = settings;
+                    if url_changed {
+                        // The cached key now belongs to a different URL; wait for
+                        // `authenticate` to reload before fetching against the new URL.
+                        this.fetched_models.clear();
+                        this.fetch_models_task = None;
+                        this.authenticate(cx).detach();
+                    } else if fetch_flag_changed || defaults_changed {
+                        this.restart_fetch_models_task(cx);
+                    }
                     cx.notify();
                 }
             })
@@ -119,6 +214,9 @@ impl OpenAiCompatibleLanguageModelProvider {
                 ),
                 settings,
                 credentials_provider,
+                http_client: http_client.clone(),
+                fetched_models: Vec::new(),
+                fetch_models_task: None,
             }
         });
 
@@ -165,11 +263,12 @@ impl LanguageModelProvider for OpenAiCompatibleLanguageModelProvider {
     }
 
     fn default_model(&self, cx: &App) -> Option<Arc<dyn LanguageModel>> {
-        self.state
-            .read(cx)
+        let state = self.state.read(cx);
+        state
             .settings
             .available_models
             .first()
+            .or_else(|| state.fetched_models.first())
             .map(|model| self.create_language_model(model.clone()))
     }
 
@@ -178,12 +277,19 @@ impl LanguageModelProvider for OpenAiCompatibleLanguageModelProvider {
     }
 
     fn provided_models(&self, cx: &App) -> Vec<Arc<dyn LanguageModel>> {
-        self.state
-            .read(cx)
-            .settings
-            .available_models
-            .iter()
-            .map(|model| self.create_language_model(model.clone()))
+        let state = self.state.read(cx);
+
+        let mut models: BTreeMap<String, AvailableModel> = BTreeMap::default();
+        for model in &state.fetched_models {
+            models.insert(model.name.clone(), model.clone());
+        }
+        for model in &state.settings.available_models {
+            models.insert(model.name.clone(), model.clone());
+        }
+
+        models
+            .into_values()
+            .map(|model| self.create_language_model(model))
             .collect()
     }
 
